@@ -49,6 +49,7 @@ typedef enum
 	ERR_M_LEV_NORM_EQUAL_0_WHEN_INITIALIZE_QUATERNION,					//GY87Task->InitializeQuaternion(),初始化四元数时，磁力计数据水平分量为0
 	ERR_W_B_NORM_EQUAL_0_WHEN_INITIALIZE_QUATERNION,					//GY87Task->InitializeQuaternion(),初始化四元数时，w_b模长为0，无法确定参考系
 	ERR_DEFAULT_WHEN_SWITCH,											//GY87Task->InitializeQuaternion(),初始化四元数时，switch()进入default分支
+																		//PIDTask->CalP(),计算P项时，switch()进入default分支
 	ERR_INITIALIZED_QUATERNION_NORM_EQUAL_0,							//GY87Task->InitializeQuaternion(),初始化四元数时，初始化的四元数模长为0
 	ERR_IIC_READ_REGISTERS_FAILED_IN_GYRO,								//GY87Task->Read_MPU6050_Gyro_Values,通过IIC读取陀螺仪数据时失败
 	ERR_IIC_READ_REGISTERS_FAILED_IN_ACCEL,								//GY87Task->Read_MPU6050_Accel_Values,通过IIC读取加速度计数据时失败
@@ -58,11 +59,66 @@ typedef enum
 	ERR_IIC_READ_REGISTERS_FAILED_WHEN_READ_I2C_BYPASS_EN,				//BSP()->GY87Init()->MPU6050_Init(),通过IIC读取I2C_BYPASS_EN时失败
 	ERR_IIC_READ_REGISTERS_FAILED_WHEN_READ_IDENTIFICATION_REGISTERS,	//BSP()->GY87Init()->HMC5883L_Init(),通过IIC读取HMC5883L的识别寄存器时失败
 	ERR_IDENTIFICATION_REGISTERS_VALUE_NOT_EQUAL_H43_IN_HMC5883L,		//BSP()->GY87Init()->HMC5883L_Init(),读取到HMC5883L的识别寄存器的值不是"H43"
-	
+	ERR_IIC_READ_REGISTERS_FAILED_IN_MPU_FRAME,							//MPU6050数据就绪标志或整帧读取失败
+
 	//Add here
 	
 	ERR_NOT_DEFINED														//ErrorHandle(),处理错误时遇到未知错误，进入了default分支
 } ErrorType;
+
+//PPM通道值
+typedef struct
+{
+	uint32_t timestamp;
+	uint16_t PPMChannels[8];			/*通道1:副翼(Roll);通道2:升降(Pitch);通道3:油门;通道4:方向(Yaw);
+										 *通道5~8:辅助通道
+										 */
+} RawPPMInfo;
+
+//包含目标姿态的结构体
+typedef struct
+{
+	uint32_t timestamp;
+	float target_roll;
+	float target_pitch;
+	float target_yaw;
+	float d_yaw;
+	float throttle;
+} Target;
+
+//PID从GY87任务处获取的信息
+typedef struct
+{
+	uint32_t timestamp;
+	float gyro[3];
+	float roll;
+	float pitch;
+	float yaw;
+} DataFrame;
+
+#if UsePIDDebugMode==1
+/*同一轮PID的调试快照，速率为rad/s，P/I/D及PWM为us。
+ *无效测量由sample_valid标记；未启用控制时，目标/PID为0、PWM为最小值。
+ */
+typedef struct
+{
+    uint32_t timestamp_ms;
+    uint32_t sequence;
+    uint32_t dropped;
+    float target_rate;
+    float actual_rate;
+    float p;
+    float i;
+    float d;
+    uint16_t pwm[4];       //逻辑电机M1/2/3/4，对应PA9/PA11/PA8/PA10
+    uint16_t dt_us;
+    uint8_t axis;
+    uint8_t arm_state;     //0上锁，1等待偏航回中，2解锁
+    uint8_t control_active;
+    uint8_t sample_valid;
+} PIDDebugFrame;
+void SendPIDDebugFrame(const PIDDebugFrame* frame); //USART1：F1+F2+FB，一组64字节
+#endif
 
 /*以下为与I2C相关的工具函数*/
 void I2C_Start(void);							//发送起始位
@@ -83,6 +139,9 @@ uint8_t I2C_Read_Registers(uint8_t addr7,uint8_t reg,uint8_t* buf,uint8_t len);/
 																			 *addr7为7位设备地址，reg为要读取数据的起始寄存器地址，
 																			 *buf为数据读取后的存放位置，len表示读取len B的数据
 																			 */
+uint8_t Read_MPU6050_Frame(RawSensorFrame* raw); /*检查DATA_RDY并连续读取14字节。
+                                                *返回1时更新加计、陀螺和时间戳；未就绪返回0，不改输出。
+                                                */
 void Read_MPU6050_Gyro_Values(int16_t* x,int16_t* y,int16_t* z);			/*读取MPU6050陀螺仪数据到内存
 																			 *指针x、y、z指向的变量分别用
 																			 *于接收X、Y、Z轴的数据
@@ -265,6 +324,11 @@ float Clip(float a,float leftclip,float rightclip);			/*数据范围限制
 															 *若a>rightclip，则返回rightclip；
 															 *否则返回a
 															 */
+uint32_t Clip_int(uint32_t a,uint32_t leftclip,uint32_t rightclip);			/*数据范围限制
+																			 *若a<leftclip，则返回leftclip；
+																			 *若a>rightclip，则返回rightclip；
+																			 *否则返回a
+																			 */
 															 
 /*以下为与上位机通信相关的函数*/
 #if UseTheHostComputerToVerifyAttitudeCalculation==1
@@ -275,4 +339,62 @@ void HostComputerSendAttitude(EulerAngles attitude);  /*发送匿名V7的0x03欧
                                                        *调用前须已完成姿态初始化；帧内角度转换为0.01度整数
                                                        */
 #endif
+
+/*以下为与PID相关的函数*/
+float NewYaw(float newyaw);		/*计算新的偏航角(yaw)
+								 *参数说明：
+								 *newyaw:该值等于lastyaw+dt*d_yaw
+								 *返回值:位于[-π,π)之间的有效偏航角
+								 */
+void CalError(float cur[3],float target[3],float result[3]);		/*计算误差值
+																	 *参数说明：
+																	 *cur:指向当前值的指针
+																	 *target:指向目标值的指针
+																	 *result:指向误差计算结果的指针
+																	 *
+																	 *Attention:
+																	 *本函数支持result与cur或target相等
+																	 *
+																	 */
+void CalP(uint8_t type,float err[3],float result[3]);				/*计算P项
+																	 *参数说明：
+																	 *type:0或1，0代表外环，1代表内环
+																	 *err:指向误差数组
+																	 *result:指向结果数组
+																	 *
+																	 *Attention:
+																	 *本函数支持err与result相等
+																	 *
+																	 */
+void CalI(float err[3],float dt,float last_i[3],float throttle,float result_p[3],float result_d[3],float result[3]);	/*计算I项
+																														 *参数说明：
+																														 *err:指向误差数组
+																														 *dt:时间间隔
+																														 *last_i:指向上一次的积分结果
+																														 *throttle:油门值
+																														 *result_p:本轮的P调节结果
+																														 *result_d:本轮的D调节结果
+																														 *result:指向本次积分结果
+																														 *
+																														 *Attention:
+																														 *本函数支持last_i与result相等，以实现原地修改
+																														 *
+																														 */
+void CalD(float gyro[3],float dt,float last_gyro[3],float result[3]); /*实测角速度负微分及一阶低通
+                                                                    *gyro、last_gyro：当前/上一帧FRD角速度，rad/s
+                                                                    *dt：实际时间间隔，s
+                                                                    *result：输入上一帧滤波D，原地更新为本帧D，单位us
+                                                                    *无效dt或非有限输入会清零D；本函数不改last_gyro。
+                                                                    */
+void CalESCValue(float throttle,float inner_output[3],float result[4]);		/*根据油门值和内环输出，计算每个电机应该下发的阈值
+																			 *参数说明：
+																			 *throttle:油门值
+																			 *inner_output:指向内环输出的数组
+																			 *result:每个电机应该下发的阈值，result[0]~result[3]分别对应电机1~电机4
+																			 *
+																			 *Attention:
+																			 *1.本函数不会进行输出限幅，即使最终计算出的阈值不在区间[ESC_PULSE_MIN,ESC_PULSE_MAX]内
+																			 *2.本函数基于main.c中描述的电机位置图编写，若电机摆放位置不同，则本函数无效
+																			 *
+																			 */
 #endif

@@ -26,7 +26,7 @@ void BlueToothInit(void)
 	
 	USART1->CR1&=~(1<<13);						//禁用USART
 
-	USART1->BRR=0x88C;							//配置波特率
+	USART1->BRR=(84000000UL+BLUETOOTH_BAUD_RATE/2UL)/BLUETOOTH_BAUD_RATE; //APB2=84MHz，四舍五入；默认115200时BRR=729(0x2D9)
 
 	USART1->CR2=0;								//配置CR2(停止位)
 
@@ -311,6 +311,29 @@ void MPU6050_Init(void)
 	I2C_Send_Byte(0x01);		//发送寄存器值
 	I2C_Stop();
 	
+	/*配置MPU6050硬件低通滤波与输出采样率。
+	 *默认DLPF_CFG=4：陀螺仪带宽20Hz，加速度计带宽21Hz；
+	 *此时内部采样率为1kHz，默认SMPLRT_DIV=9得到100Hz输出。
+	 */
+	I2C_Start();
+	I2C_Send_Addr(0x68,0);
+	I2C_Send_Byte(0x1A);
+	I2C_Send_Byte(MPU6050_DLPF_CFG);
+	I2C_Stop();
+	
+	I2C_Start();
+	I2C_Send_Addr(0x68,0);
+	I2C_Send_Byte(0x19);
+	I2C_Send_Byte(MPU6050_SMPLRT_DIV);
+	I2C_Stop();
+	
+	/*使能DATA_RDY状态，供任务轮询INT_STATUS；不使用INT引脚或EXTI。 */
+	I2C_Start();
+	I2C_Send_Addr(0x68,0);
+	I2C_Send_Byte(0x38);
+	I2C_Send_Byte(0x01);
+	I2C_Stop();
+	
 	/*配置陀螺仪量程
 	 */
 	I2C_Start();
@@ -342,13 +365,13 @@ void MPU6050_Init(void)
 	I2C_Send_Byte(value);
 	I2C_Stop();
 	
-	//使能I2C_BYPASS_EN
+	//使能I2C_BYPASS_EN，并令INT_RD_CLEAR=0：仅读INT_STATUS清除状态
 	if(!I2C_Read_Registers(0x68,0x37,&value,1))
 	{
 		errtype=ERR_IIC_READ_REGISTERS_FAILED_WHEN_READ_I2C_BYPASS_EN;
 		ErrorHandle(errtype);
 	}
-	value|=0x02;
+	value=(value&~0x10U)|0x02U;
 	I2C_Start();
 	I2C_Send_Addr(0x68,0);		//发送设备地址,写模式
 	I2C_Send_Byte(0x37);

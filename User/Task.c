@@ -1,6 +1,7 @@
 #include "stm32f4xx.h"                  // Device header
 #include "ucos_ii.h"
 #include "Tool.h"
+#include <math.h>
 
 //共享变量
 RawSensorFrame raw_sensorframe;				//从传感器读取到的原始数据
@@ -11,22 +12,18 @@ Quaternion quaternion;			//四元数
 EulerAngles eulerangles;		//欧拉角
 float RotationMatrix[3][3];		//旋转矩阵
 
+Target target;			//目标姿态及油门
+DataFrame dataframe;	//时间戳、陀螺仪数据、欧拉角数据，供PID任务使用
+
 #if UseTheHostComputerToVerifyAttitudeCalculation==1
 static uint8_t host_attitude_ready=0;
 #endif
 
-volatile uint16_t PPMChannels[8]={0};		/*通道1:副翼;通道2:升降;通道3:油门;通道4:方向;
-											 *通道5~8:辅助通道
-											 */
-
-//测试通道
-uint8_t channel=2;
-
 //信号量定义
-extern OS_EVENT *Sem_BlueTooth;		//GY87数据就绪后，通知蓝牙任务发送数据
-extern OS_EVENT *Sem_GY87;		//TIM3通知GY87Task采集数据
-extern OS_EVENT *Sem_Receiver;		//每次PPM信号到来时通知ReceiverTask处理帧信号
-extern OS_EVENT *Sem_FrameReady;	//当一次完整的PPM信号接收完毕后，通知MotorTask处理
+extern OS_EVENT *Sem_BlueTooth;			//GY87数据就绪后，通知蓝牙任务发送数据
+extern OS_EVENT *Sem_GY87;				//TIM3通知GY87Task采集数据
+extern OS_EVENT *Sem_Receiver;			//每次PPM信号到来时通知ReceiverTask处理帧信号
+extern OS_EVENT *Sem_Attitude_Ready;	//一次姿态解算完成时，通知PIDTask()运行
 
 void BlueToothTask(void *p_arg)
 {
@@ -86,9 +83,9 @@ void GY87Task(void *p_arg)
 	ErrorType errtype;
 	uint8_t firstexec=1;
 	uint8_t frames_since_send=0;
-	RawSensorFrame gy87_raw_sensorframe;
+	RawSensorFrame gy87_raw_sensorframe={0};
 	SensorFrame gy87_corrected_raw_sensorframe;
-	SensorFrame gy87_sensorframe;
+	SensorFrame gy87_sensorframe={0};
 	SensorFrame last_gy87_sensorframe;
 	float dt=0.0f;
 	uint32_t maxcount=0xFFFFFFFF;	//DWT->CYCCNT的最大值
@@ -103,6 +100,7 @@ void GY87Task(void *p_arg)
 	float transposed_q[3][3],J_accel[3][4],J_mag[3][4];
 	uint8_t mag_readed=0;
 	uint8_t mag_updated=0;
+	DataFrame gy87_dataframe;
 	
 	Omega.w=0.0f;
 	
@@ -118,9 +116,8 @@ void GY87Task(void *p_arg)
 		OSSemSet(Sem_GY87,0,&err);
 		if(err!=OS_ERR_NONE) continue;
 
-		gy87_raw_sensorframe.timestamp=DWT->CYCCNT;
-		Read_MPU6050_Accel_Values(&gy87_raw_sensorframe.accel[0], &gy87_raw_sensorframe.accel[1], &gy87_raw_sensorframe.accel[2]);
-		Read_MPU6050_Gyro_Values(&gy87_raw_sensorframe.gyro[0], &gy87_raw_sensorframe.gyro[1], &gy87_raw_sensorframe.gyro[2]);
+		//MPU与TIM3相位独立；未就绪时跳过，避免重复使用旧角速度积分。
+		if(!Read_MPU6050_Frame(&gy87_raw_sensorframe)) continue;
 		if(Read_HMC5883L_Values(&gy87_raw_sensorframe.mag[0],&gy87_raw_sensorframe.mag[1],&gy87_raw_sensorframe.mag[2])==0x01)
 		{
 			mag_readed=1;
@@ -136,6 +133,11 @@ void GY87Task(void *p_arg)
 		corrected_raw_sensorframe=gy87_corrected_raw_sensorframe;
 		sensorframe=gy87_sensorframe;
 		OS_EXIT_CRITICAL();
+		gy87_dataframe.timestamp=gy87_sensorframe.timestamp;
+		for(int i=0;i<3;i++)
+		{
+			gy87_dataframe.gyro[i]=gy87_sensorframe.gyro[i];
+		}
 		
 		if(firstexec)
 		{
@@ -145,6 +147,9 @@ void GY87Task(void *p_arg)
 				MatrixOfQuaternion(&gy87_quaternion,gy87_RotationMatrix);
 				Transpose(gy87_RotationMatrix,transposed_q);
 				QuaternionToEulerAngles(gy87_RotationMatrix,&gy87_eulerangles);
+				gy87_dataframe.roll=gy87_eulerangles.roll;
+				gy87_dataframe.pitch=gy87_eulerangles.pitch;
+				gy87_dataframe.yaw=gy87_eulerangles.yaw;
 				OS_ENTER_CRITICAL();
 				quaternion=gy87_quaternion;
 				for(int i=0;i<3;i++)
@@ -158,6 +163,7 @@ void GY87Task(void *p_arg)
 #if UseTheHostComputerToVerifyAttitudeCalculation==1
 				host_attitude_ready=1;
 #endif
+				dataframe=gy87_dataframe;
 				OS_EXIT_CRITICAL();
 				firstexec=0;
 			}
@@ -200,6 +206,9 @@ void GY87Task(void *p_arg)
 				MatrixOfQuaternion(&gy87_quaternion,gy87_RotationMatrix);
 				Transpose(gy87_RotationMatrix,transposed_q);
 				QuaternionToEulerAngles(gy87_RotationMatrix,&gy87_eulerangles);
+				gy87_dataframe.roll=gy87_eulerangles.roll;
+				gy87_dataframe.pitch=gy87_eulerangles.pitch;
+				gy87_dataframe.yaw=gy87_eulerangles.yaw;
 				
 				OS_ENTER_CRITICAL();
 				quaternion=gy87_quaternion;
@@ -211,7 +220,9 @@ void GY87Task(void *p_arg)
 					}
 				}
 				eulerangles=gy87_eulerangles;
+				dataframe=gy87_dataframe;
 				OS_EXIT_CRITICAL();
+				OSSemPost(Sem_Attitude_Ready);
 				continue;
 			}
 			Cal_3_3_plus_3_1(transposed_q,unitvector_up,predicted_accel);
@@ -282,6 +293,9 @@ void GY87Task(void *p_arg)
 			MatrixOfQuaternion(&gy87_quaternion,gy87_RotationMatrix);
 			Transpose(gy87_RotationMatrix,transposed_q);
 			QuaternionToEulerAngles(gy87_RotationMatrix,&gy87_eulerangles);
+			gy87_dataframe.roll=gy87_eulerangles.roll;
+			gy87_dataframe.pitch=gy87_eulerangles.pitch;
+			gy87_dataframe.yaw=gy87_eulerangles.yaw;
 		}
 		
 		if(!firstexec)
@@ -296,7 +310,9 @@ void GY87Task(void *p_arg)
 				}
 			}
 			eulerangles=gy87_eulerangles;
+			dataframe=gy87_dataframe;
 			OS_EXIT_CRITICAL();
+			OSSemPost(Sem_Attitude_Ready);
 		}
 		
 		//每采集10帧通知一次，100Hz采集时蓝牙约10Hz
@@ -317,9 +333,13 @@ void ReceiverTask(void *p_arg)
 	OS_CPU_SR  cpu_sr = 0u;
 	#endif
 	
+	RawPPMInfo receivertask_rawppminfo;
+	Target receivertask_target;
 	static uint32_t LastCapture=0;		//上一次捕获到的计数值
     static uint8_t ChannelIndex=0;		//指示下一个要写入PulseWidth的通道
     uint32_t CurrentCapture;			//本次捕获到的计数值
+	float roll,pitch,dyaw,throttle;
+	uint8_t data_not_ready=1;
 	
 	while(1)
 	{
@@ -334,29 +354,42 @@ void ReceiverTask(void *p_arg)
 			}															//  |------┘
 			else														//  |
 			{															//  |
-				PulseWidth=(0xFFFF-LastCapture)+CurrentCapture;			//  |
+				PulseWidth=(0xFFFF-LastCapture)+CurrentCapture+1;		//  |
 			}															//--┘
 			//严格的脉冲宽度验证
 			if(PulseWidth>2500)
 			{
+				data_not_ready=0;
 				//识别为帧同步脉冲，识别一帧的结束
 				if(ChannelIndex>=4)	//至少要有4个通道才认为是有效帧
 				{
-					OSSemPost(Sem_FrameReady);
+					roll=((float)(receivertask_rawppminfo.PPMChannels[0]-PPM_CHANNEL_MEAN)/(float)(PPM_CHANNEL_MEAN-PPM_CHANNEL_MIN))*ROLL_MAX;
+					pitch=((float)(receivertask_rawppminfo.PPMChannels[1]-PPM_CHANNEL_MEAN)/(float)(PPM_CHANNEL_MEAN-PPM_CHANNEL_MIN))*PITCH_MAX;
+					dyaw=((float)(receivertask_rawppminfo.PPMChannels[3]-PPM_CHANNEL_MEAN)/(float)(PPM_CHANNEL_MEAN-PPM_CHANNEL_MIN))*W_YAW_MAX;
+					throttle=((float)(receivertask_rawppminfo.PPMChannels[2]-PPM_CHANNEL_MIN)/(float)(PPM_CHANNEL_MAX-PPM_CHANNEL_MIN));
+					receivertask_target.target_roll=roll;
+					receivertask_target.target_pitch=pitch;
+					receivertask_target.d_yaw=dyaw;
+					receivertask_target.throttle=throttle;
+					receivertask_target.timestamp=receivertask_rawppminfo.timestamp;
+					receivertask_target.target_yaw=0.0f;
+					OS_ENTER_CRITICAL();
+					target=receivertask_target;
+					OS_EXIT_CRITICAL();
 				}
 				ChannelIndex=0;
 			} 
 			//通道脉冲范围检查
-			else if(PulseWidth>=900&&PulseWidth<=2100&&ChannelIndex<8)
+			else if(!data_not_ready&&PulseWidth>=PPM_CHANNEL_MIN-100&&PulseWidth<=PPM_CHANNEL_MAX+100&&ChannelIndex<8)
 			{
-				OS_ENTER_CRITICAL();
-				PPMChannels[ChannelIndex]=PulseWidth; //将脉冲宽度存入数组
-				OS_EXIT_CRITICAL();
+				if(ChannelIndex==0) receivertask_rawppminfo.timestamp=DWT->CYCCNT;
+				receivertask_rawppminfo.PPMChannels[ChannelIndex]=Clip_int(PulseWidth,PPM_CHANNEL_MIN,PPM_CHANNEL_MAX); //将脉冲宽度存入数组
 				ChannelIndex++;
 			}
 			//无效脉冲，重置通道计数（可能是噪声）
 			else
 			{
+				data_not_ready=1;
 				ChannelIndex=0;//遇到无效脉冲，重新开始
 			}
 			LastCapture=CurrentCapture;
@@ -364,44 +397,410 @@ void ReceiverTask(void *p_arg)
 	}
 }
 
-void MotorTask(void *p_arg)
+#if UsePIDDebugMode==1
+extern OS_EVENT *Sem_PIDDebug;
+
+/* PID单生产者、调试任务单消费者；队列满时不阻塞控制。 */
+static PIDDebugFrame pid_debug_queue[PID_DEBUG_QUEUE_DEPTH];
+static uint8_t pid_debug_head=0;
+static uint8_t pid_debug_tail=0;
+static uint8_t pid_debug_count=0;
+
+static void PIDDebug_Publish(const DataFrame *sample,const float rate[3],
+                             const float p[3],const float integral[3],const float d[3],
+                             const uint16_t pwm[4],uint8_t arm_state,
+                             uint8_t active,uint8_t sample_valid,float dt)
 {
-	#if OS_CRITICAL_METHOD==3u
-	OS_CPU_SR  cpu_sr = 0u;
-	#endif
-	
-	(void)p_arg;
+#if OS_CRITICAL_METHOD==3u
+	OS_CPU_SR cpu_sr=0u;
+#endif
+	static uint8_t clock_started=0;
+	static uint32_t last_cycles=0;
+	static uint32_t remaining_cycles=0;
+	static uint32_t timestamp_ms=0;
+	static uint32_t sequence=0;
+	static uint32_t dropped=0;
+	uint32_t cycles=DWT->CYCCNT;
+	uint32_t delta;
+	uint8_t accepted=0;
+	PIDDebugFrame snapshot;
+
+	if(!clock_started)
+	{
+		last_cycles=cycles;
+		clock_started=1;
+	}
+	else
+	{
+		delta=(uint32_t)(cycles-last_cycles);
+		last_cycles=cycles;
+		timestamp_ms+=delta/84000UL;
+		remaining_cycles+=delta%84000UL;
+		if(remaining_cycles>=84000UL)
+		{
+			++timestamp_ms;
+			remaining_cycles-=84000UL;
+		}
+	}
+
+	snapshot.timestamp_ms=timestamp_ms;
+	snapshot.sequence=++sequence;
+	snapshot.dropped=dropped;
+	snapshot.axis=PID_DEBUG_AXIS;
+	snapshot.arm_state=arm_state;
+	snapshot.control_active=active;
+	snapshot.sample_valid=(uint8_t)(sample_valid&&sample!=0);
+	snapshot.actual_rate=snapshot.sample_valid?sample->gyro[PID_DEBUG_AXIS]:0.0f;
+	snapshot.target_rate=0.0f;
+	snapshot.p=0.0f;
+	snapshot.i=0.0f;
+	snapshot.d=0.0f;
+	snapshot.dt_us=0;
+	for(int motor=0;motor<4;motor++) snapshot.pwm[motor]=ESC_PULSE_MIN;
+	if(active)
+	{
+		snapshot.target_rate=rate[PID_DEBUG_AXIS];
+		snapshot.p=p[PID_DEBUG_AXIS];
+		snapshot.i=integral[PID_DEBUG_AXIS];
+		snapshot.d=d[PID_DEBUG_AXIS];
+		for(int motor=0;motor<4;motor++) snapshot.pwm[motor]=pwm[motor];
+		if(isfinite(dt)&&dt>0.0f)
+		{
+			if(dt>=0.065535f) snapshot.dt_us=65535U;
+			else snapshot.dt_us=(uint16_t)(dt*1000000.0f);
+		}
+	}
+
+	OS_ENTER_CRITICAL();
+	if(pid_debug_count<PID_DEBUG_QUEUE_DEPTH)
+	{
+		pid_debug_queue[pid_debug_head]=snapshot;
+		pid_debug_head=(uint8_t)((pid_debug_head+1U)%PID_DEBUG_QUEUE_DEPTH);
+		++pid_debug_count;
+		accepted=1;
+	}
+	OS_EXIT_CRITICAL();
+	if(accepted) OSSemPost(Sem_PIDDebug);
+	else ++dropped;
+}
+
+void PIDDebugTask(void *p_arg)
+{
+#if OS_CRITICAL_METHOD==3u
+	OS_CPU_SR cpu_sr=0u;
+#endif
 	INT8U err;
-	volatile uint16_t PPMChannelsSaved[8]={0};
-	
+	uint8_t available;
+	PIDDebugFrame snapshot;
+	(void)p_arg;
+
 	while(1)
 	{
-		OSSemPend(Sem_FrameReady,6,&err);			//第二个参数设置为6，代表6个tick没有等待到信号量就会直接返回继续执行，而不是继续等待，返回的
-													//err是OS_ERR_TIMEOUT。该设置用于信号丢失检测。
+		OSSemPend(Sem_PIDDebug,0,&err);
+		if(err!=OS_ERR_NONE) continue;
+		available=0;
+		OS_ENTER_CRITICAL();
+		if(pid_debug_count!=0)
+		{
+			snapshot=pid_debug_queue[pid_debug_tail];
+			pid_debug_tail=(uint8_t)((pid_debug_tail+1U)%PID_DEBUG_QUEUE_DEPTH);
+			--pid_debug_count;
+			available=1;
+		}
+		OS_EXIT_CRITICAL();
+		if(available) SendPIDDebugFrame(&snapshot);
+	}
+}
+#endif
+
+/*校准模式始终上锁；工作/调试模式均需完成解锁流程
+ *
+ *解锁:油门不高于ESC_ARM_LOW_THROTTLE，正偏航保持ESC_ARM_HOLD_MS(ms)，然后保持低油门并将偏航回中;
+ *上锁:低油门下，反向偏航保持ESC_DISARM_HOLD_MS(ms);
+ *超时:遥控数据超过ESC_RC_TIMEOUT_MS(ms)或姿态数据超过ESC_ATTITUDE_TIMEOUT_MS(ms)，重新上锁.
+ */
+void PIDTask(void *p_arg)
+{
+	#if OS_CRITICAL_METHOD==3u
+	OS_CPU_SR cpu_sr=0u;
+	#endif
+
+	(void)p_arg;
+	INT8U err;
+
+	enum {ESC_LOCKED,ESC_WAIT_YAW_CENTER,ESC_ARMED} arm_state=ESC_LOCKED;
+	uint8_t gesture_active=0;
+	uint32_t gesture_start=0;
+	uint8_t receiver_ready=0;
+	uint32_t last_target_timestamp=0;
+	uint8_t input_ready;
+	uint8_t sample_valid;
+	uint8_t low_throttle;
+	uint8_t gesture_requested;
+	uint32_t gesture_hold_ms;
+	uint32_t now;
+	float yaw_command;
+
+	const uint32_t rc_timeout_cycles=ESC_RC_TIMEOUT_MS*84000UL;
+	const uint32_t attitude_timeout_cycles=ESC_ATTITUDE_TIMEOUT_MS*84000UL;
+	const INT16U attitude_wait_ticks=(INT16U)((ESC_ATTITUDE_TIMEOUT_MS*OS_TICKS_PER_SEC+999UL)/1000UL);
+
+	DataFrame pid_dataframe;
+	Target pid_target;
+	uint32_t dt_timestamp=0;
+	uint32_t last_dt_timestamp=0;
+	float dt=0.0f;
+	uint8_t firstexec=1;
+	uint8_t first_outer_or_inner=1;
+	float last_yaw=0.0f;
+	
+#if INNER_LOOP_PARAMETER_TUNING!=1
+	uint8_t outer_count_target=INNER_AND_OUTER_LOOP_EXECUTION_FREQUENCY_RATIO;
+	uint8_t outer_count=INNER_AND_OUTER_LOOP_EXECUTION_FREQUENCY_RATIO;
+#endif
+
+	/*外环变量*/
+	float w_target[3];
+#if INNER_LOOP_PARAMETER_TUNING!=1
+	float outer_err[3];
+#if UseOptimizedOuterLoop==1
+	float tmp_data[3];
+#endif
+#endif
+
+	/*内环变量*/
+	float last_inner_gyro[3];
+	float inner_err[3];
+	float result_p[3];
+	float result_i[3];
+	float result_d[3];
+	float inner_output[3];
+
+	/*电机输出部分的变量*/
+	float esc_value[4];
+	uint16_t final_result[4];
+
+	while(1)
+	{
+		input_ready=0;
+		sample_valid=0;
+		low_throttle=1;
+		OSSemPend(Sem_Attitude_Ready,attitude_wait_ticks,&err);
 		if(err==OS_ERR_NONE)
 		{
 			OS_ENTER_CRITICAL();
-			for(int i=0;i<8;i++)
-			{
-				PPMChannelsSaved[i]=PPMChannels[i];
-			}
+			pid_target=target;
+			pid_dataframe=dataframe;
 			OS_EXIT_CRITICAL();
-			uint16_t throttle=PPMChannelsSaved[channel];
-			//严格的信号验证
-            //if(throttle>=1000&&throttle<=2000)
-			//{
-                //有效信号,设置油门
-                ESCSetThrottle(throttle,throttle,throttle,throttle);
-            //}
-			//else
-			//{
-                //无效信号,安全停止
-                //ESCSetThrottle(1000,1000,1000,1000);
-            //}
+
+			now=DWT->CYCCNT;
+			/* 至少观察到一帧新的遥控数据，才承认遥控已就绪。 */
+			if(pid_target.timestamp!=last_target_timestamp)
+			{
+				last_target_timestamp=pid_target.timestamp;
+				receiver_ready=1;
+			}
+			//姿态样本有效性独立于遥控和电机控制模式。
+			sample_valid=((uint32_t)(now-pid_dataframe.timestamp)<=attitude_timeout_cycles &&
+				isfinite(pid_dataframe.roll) && isfinite(pid_dataframe.pitch) &&
+				isfinite(pid_dataframe.yaw));
+			for(int i=0;i<3;i++)
+			{
+				if(!isfinite(pid_dataframe.gyro[i])) sample_valid=0;
+			}
+			input_ready=(UseMotorControl==1 && receiver_ready && sample_valid &&
+				(uint32_t)(now-pid_target.timestamp)<=rc_timeout_cycles &&
+				isfinite(pid_target.throttle) && isfinite(pid_target.d_yaw) &&
+				isfinite(pid_target.target_roll) && isfinite(pid_target.target_pitch));
 		}
-		else if(err==OS_ERR_TIMEOUT)
+
+		if(!input_ready)	//失联、姿态超时或校准模式都回到上锁状态
 		{
-			ESCSetThrottle(1000,1000,1000,1000);
+			arm_state=ESC_LOCKED;
+			gesture_active=0;
+			receiver_ready=0;
 		}
+		else
+		{
+			low_throttle=(pid_target.throttle<=ESC_ARM_LOW_THROTTLE);
+			yaw_command=ESC_ARM_YAW_DIRECTION*pid_target.d_yaw;
+
+			if(arm_state==ESC_WAIT_YAW_CENTER)		//解锁手势完成后，仍需低油门并将偏航杆回中
+			{
+				if(!low_throttle||yaw_command<=-ESC_ARM_YAW_THRESHOLD*W_YAW_MAX)
+				{
+					arm_state=ESC_LOCKED;
+				}
+				else if(fabsf(yaw_command)<=ESC_ARM_YAW_CENTER*W_YAW_MAX)
+				{
+					arm_state=ESC_ARMED;
+				}
+			}
+			else
+			{
+				if(arm_state==ESC_LOCKED)
+				{
+					gesture_requested=(low_throttle&&yaw_command>=ESC_ARM_YAW_THRESHOLD*W_YAW_MAX);
+					gesture_hold_ms=ESC_ARM_HOLD_MS;
+				}
+				else
+				{
+					gesture_requested=(low_throttle&&yaw_command<=-ESC_ARM_YAW_THRESHOLD*W_YAW_MAX);
+					gesture_hold_ms=ESC_DISARM_HOLD_MS;
+				}
+
+				if(!gesture_requested)
+				{
+					gesture_active=0;
+				}
+				else if(!gesture_active)
+				{
+					gesture_active=1;
+					gesture_start=pid_target.timestamp;
+				}
+				else if((uint32_t)(pid_target.timestamp-gesture_start)>=gesture_hold_ms*84000UL)		//用遥控帧时间计时，重复使用同一旧帧不会推进手势
+				{
+					if(arm_state==ESC_LOCKED) arm_state=ESC_WAIT_YAW_CENTER;
+					else arm_state=ESC_LOCKED;
+					gesture_active=0;
+				}
+			}
+		}
+
+		if(!input_ready||arm_state!=ESC_ARMED||low_throttle)
+		{
+			ESCSetThrottle(ESC_PULSE_MIN,ESC_PULSE_MIN,ESC_PULSE_MIN,ESC_PULSE_MIN);
+			firstexec=1;
+			first_outer_or_inner=1;
+
+#if INNER_LOOP_PARAMETER_TUNING!=1
+			outer_count=outer_count_target;
+#endif
+
+			last_dt_timestamp=0;
+			last_yaw=0.0f;
+			for(int i=0;i<3;i++)
+			{
+				result_i[i]=0.0f;
+				result_d[i]=0.0f;
+				last_inner_gyro[i]=0.0f;
+				inner_output[i]=0.0f;
+				w_target[i]=0.0f;
+			}
+#if UsePIDDebugMode==1
+			PIDDebug_Publish(sample_valid?&pid_dataframe:0,0,0,0,0,0,
+			                 (uint8_t)arm_state,0,sample_valid,0.0f);
+#endif
+			continue;
+		}
+
+		if(firstexec)		//进入高油门控制第一拍，以当前姿态重新建立控制基准
+		{
+			firstexec=0;
+			last_dt_timestamp=pid_dataframe.timestamp;
+			last_yaw=pid_dataframe.yaw;
+			for(int i=0;i<3;i++)
+			{
+				last_inner_gyro[i]=pid_dataframe.gyro[i];
+				result_d[i]=0.0f;
+			}
+#if UsePIDDebugMode==1
+			PIDDebug_Publish(&pid_dataframe,0,0,0,0,0,
+			                 (uint8_t)arm_state,0,sample_valid,0.0f);
+#endif
+			continue;
+		}
+
+		dt_timestamp=pid_dataframe.timestamp;
+		if(dt_timestamp==last_dt_timestamp) continue; //同一姿态帧不重复积分
+		dt=(float)(uint32_t)(dt_timestamp-last_dt_timestamp)/84000000.0f;
+		last_dt_timestamp=dt_timestamp;
+		last_yaw=NewYaw(last_yaw+dt*pid_target.d_yaw);
+		pid_target.target_yaw=last_yaw;
+
+#if INNER_LOOP_PARAMETER_TUNING==1
+		
+		w_target[0]=TARGET_X;
+		w_target[1]=TARGET_Y;
+		w_target[2]=TARGET_Z;
+		
+#else
+
+		//外环控制
+		if(outer_count==outer_count_target||first_outer_or_inner)		//外环的执行频率控制
+		{
+			outer_count=1;
+			
+			outer_err[0]=pid_target.target_roll-pid_dataframe.roll;
+			outer_err[1]=pid_target.target_pitch-pid_dataframe.pitch;
+			outer_err[2]=NewYaw(pid_target.target_yaw-pid_dataframe.yaw);
+			
+#if UseOptimizedOuterLoop==1
+			CalP(0,outer_err,tmp_data);
+			w_target[0]=tmp_data[0]-sinf(pid_dataframe.pitch)*tmp_data[2];
+			w_target[1]=cosf(pid_dataframe.roll)*tmp_data[1]+sinf(pid_dataframe.roll)*cosf(pid_dataframe.pitch)*tmp_data[2];
+			w_target[2]=-sinf(pid_dataframe.roll)*tmp_data[1]+cosf(pid_dataframe.roll)*cosf(pid_dataframe.pitch)*tmp_data[2];
+#else
+			CalP(0,outer_err,w_target);
+#endif
+		}
+		else
+		{
+			outer_count++;
+		}
+
+#endif
+		
+		//内环控制
+		for(int i=0;i<3;i++)
+		{
+			inner_output[i]=0.0f;
+		}
+		
+		CalError(pid_dataframe.gyro,w_target,inner_err);
+		
+		CalP(1,inner_err,result_p);
+		if(!first_outer_or_inner)
+		{
+			CalD(pid_dataframe.gyro,dt,last_inner_gyro,result_d);
+			
+			for(int i=0;i<3;i++)
+			{
+				last_inner_gyro[i]=pid_dataframe.gyro[i];
+			}
+			
+			CalI(inner_err,dt,result_i,pid_target.throttle,result_p,result_d,result_i);
+			for(int i=0;i<3;i++)
+			{
+				inner_output[i]+=result_i[i];
+				inner_output[i]+=result_d[i];
+			}
+		}
+		else
+		{
+			for(int i=0;i<3;i++)
+			{
+				last_inner_gyro[i]=pid_dataframe.gyro[i];
+				result_i[i]=0.0f;
+				result_d[i]=0.0f;
+			}
+			first_outer_or_inner=0;
+		}
+		for(int i=0;i<3;i++)
+		{
+			inner_output[i]+=result_p[i];
+		}
+		
+		//电机输出
+		CalESCValue(pid_target.throttle,inner_output,esc_value);
+		for(int i=0;i<4;i++)
+		{
+			final_result[i]=(uint16_t)Clip(esc_value[i],ESC_PULSE_MIN,ESC_PULSE_MAX);
+		}
+		ESCSetThrottle(final_result[2],final_result[0],final_result[3],final_result[1]);
+#if UsePIDDebugMode==1
+		PIDDebug_Publish(&pid_dataframe,w_target,result_p,result_i,result_d,final_result,
+		                 (uint8_t)arm_state,1,sample_valid,dt);
+#endif
 	}
 }

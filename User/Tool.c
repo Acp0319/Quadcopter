@@ -169,6 +169,36 @@ fail:
     return 0x00;
 }
 
+uint8_t Read_MPU6050_Frame(RawSensorFrame* raw)
+{
+	uint8_t status;
+	uint8_t buf[14];
+	uint32_t timestamp;
+
+	if(!I2C_Read_Registers(0x68,0x3A,&status,1))
+	{
+		ErrorHandle(ERR_IIC_READ_REGISTERS_FAILED_IN_MPU_FRAME);
+		return 0;
+	}
+	if(!(status&0x01U)) return 0;
+
+	timestamp=DWT->CYCCNT;
+	if(!I2C_Read_Registers(0x68,0x3B,buf,14))
+	{
+		ErrorHandle(ERR_IIC_READ_REGISTERS_FAILED_IN_MPU_FRAME);
+		return 0;
+	}
+
+	/* 连续读取加计、温度和陀螺寄存器，跳过中间两字节温度。 */
+	for(int i=0;i<3;i++)
+	{
+		raw->accel[i]=(int16_t)(((uint16_t)buf[2*i]<<8)|buf[2*i+1]);
+		raw->gyro[i]=(int16_t)(((uint16_t)buf[8+2*i]<<8)|buf[9+2*i]);
+	}
+	raw->timestamp=timestamp;
+	return 1;
+}
+
 void Read_MPU6050_Gyro_Values(int16_t* x,int16_t* y,int16_t* z)
 {
 	ErrorType errtype;
@@ -206,6 +236,7 @@ uint8_t Read_HMC5883L_Values(int16_t* x,int16_t* y,int16_t* z)
 	ErrorType errtype;
 	uint8_t tmp[6];
 	uint8_t result;
+	int16_t tmp_x,tmp_y,tmp_z;
 	
 	if(!I2C_Read_Registers(0x1E,0x09,&result,1))
 	{
@@ -222,9 +253,16 @@ uint8_t Read_HMC5883L_Values(int16_t* x,int16_t* y,int16_t* z)
 		ErrorHandle(errtype);
 	}
 	
-	*x=(int16_t)((tmp[0]<<8)|tmp[1]);
-	*y=(int16_t)((tmp[4]<<8)|tmp[5]);
-	*z=(int16_t)((tmp[2]<<8)|tmp[3]);
+	tmp_x=(int16_t)((tmp[0]<<8)|tmp[1]);
+	tmp_y=(int16_t)((tmp[4]<<8)|tmp[5]);
+	tmp_z=(int16_t)((tmp[2]<<8)|tmp[3]);
+	
+	if(tmp_x==-4096||tmp_y==-4096||tmp_z==-4096) return 0x00;
+	
+	*x=tmp_x;
+	*y=tmp_y;
+	*z=tmp_z;
+	
 	return 0x01;
 }
 
@@ -307,6 +345,9 @@ void Serial_SendInt16(int16_t num)
 
 void DataTransfer(RawSensorFrame rawdata,SensorFrame data,Quaternion q,EulerAngles e)
 {
+#if UsePIDDebugMode==1
+	(void)rawdata; (void)data; (void)q; (void)e; //调试模式由独立任务发送二进制帧
+#endif
 #if UseCalibrationMode==1
 	/*校准模式数据发送的格式：timestamp,mag_timestamp,accel_x,accel_y,accel_z,gyro_x,gyro_y,gyro_z,mag_x,mag_y,mag_z
 	 *每行一帧，每行的行首有固定前缀"CalibrationMode:"
@@ -396,6 +437,84 @@ void DataTransfer(RawSensorFrame rawdata,SensorFrame data,Quaternion q,EulerAngl
 #endif
 }
 
+#if UsePIDDebugMode==1
+/*匿名V7.3灵活帧：仅传整数，DATA小端；每帧最多10个字段。*/
+static void PIDDebugWriteU16(uint8_t* buffer,uint8_t* index,uint16_t value)
+{
+    buffer[(*index)++]=(uint8_t)value;
+    buffer[(*index)++]=(uint8_t)(value>>8);
+}
+
+static void PIDDebugWriteU32(uint8_t* buffer,uint8_t* index,uint32_t value)
+{
+    for(uint8_t n=0;n<4U;n++) buffer[(*index)++]=(uint8_t)(value>>(8U*n));
+}
+
+/*转换前限幅，避免非有限数或超范围浮点数转整数。*/
+static int32_t PIDDebugFixed(float value,float scale)
+{
+    float scaled=value*scale;
+    if(!isfinite(scaled))
+    {
+        if(isnan(scaled)) return 0;
+        return scaled>0.0f?INT32_MAX:INT32_MIN;
+    }
+    if(scaled>=2147483648.0f) return INT32_MAX;
+    if(scaled<=-2147483648.0f) return INT32_MIN;
+    //float绝对值达到2^23时已无小数，不再加0.5，避免改变整数值。
+    if(fabsf(scaled)<8388608.0f) scaled+=(scaled>=0.0f?0.5f:-0.5f);
+    return (int32_t)scaled;
+}
+
+static void PIDDebugSendPacket(uint8_t* packet,uint8_t id,uint8_t length)
+{
+    uint8_t sc=0,ac=0;
+    packet[0]=0xAA;
+    packet[1]=0xFF;
+    packet[2]=id;
+    packet[3]=length;
+    for(uint8_t n=0;n<(uint8_t)(length+4U);n++)
+    {
+        sc=(uint8_t)(sc+packet[n]);
+        ac=(uint8_t)(ac+sc);
+        Serial_SendByte(packet[n]);
+    }
+    Serial_SendByte(sc);
+    Serial_SendByte(ac);
+}
+
+void SendPIDDebugFrame(const PIDDebugFrame* frame)
+{
+    uint8_t packet[36];
+    uint8_t index=4U;
+    const float rate_scale=100.0f*180.0f/PI; //rad/s -> 0.01 deg/s
+
+    /*F1: S32*6(time,target,actual,P,I,D), U16*4(M1..M4)；32字节DATA。*/
+    PIDDebugWriteU32(packet,&index,frame->timestamp_ms&0x7FFFFFFFUL);
+    PIDDebugWriteU32(packet,&index,(uint32_t)PIDDebugFixed(frame->target_rate,rate_scale));
+    PIDDebugWriteU32(packet,&index,(uint32_t)PIDDebugFixed(frame->actual_rate,rate_scale));
+    PIDDebugWriteU32(packet,&index,(uint32_t)PIDDebugFixed(frame->p,1000.0f));
+    PIDDebugWriteU32(packet,&index,(uint32_t)PIDDebugFixed(frame->i,1000.0f));
+    PIDDebugWriteU32(packet,&index,(uint32_t)PIDDebugFixed(frame->d,1000.0f));
+    for(uint8_t n=0;n<4U;n++) PIDDebugWriteU16(packet,&index,frame->pwm[n]);
+    PIDDebugSendPacket(packet,0xF1,32U);
+
+    /*F2: U8*4(axis,arm,active,valid), S32*2(sequence,dropped), U16(dt_us)。*/
+    index=4U;
+    packet[index++]=frame->axis;
+    packet[index++]=frame->arm_state;
+    packet[index++]=frame->control_active;
+    packet[index++]=frame->sample_valid;
+    PIDDebugWriteU32(packet,&index,frame->sequence&0x7FFFFFFFUL);
+    PIDDebugWriteU32(packet,&index,frame->dropped>0x7FFFFFFFUL?0x7FFFFFFFUL:frame->dropped);
+    PIDDebugWriteU16(packet,&index,frame->dt_us);
+    PIDDebugSendPacket(packet,0xF2,14U);
+
+    //FB让上位机在整组数据到齐后同步刷新；需在波形设置中启用触发式同步刷新。
+    PIDDebugSendPacket(packet,0xFB,0U);
+}
+#endif
+
 void ESCSetThrottle(uint16_t PA8throttle,uint16_t PA9throttle,uint16_t PA10throttle,uint16_t PA11throttle)
 {
 	AssertThrottle(&PA8throttle);
@@ -410,21 +529,14 @@ void ESCSetThrottle(uint16_t PA8throttle,uint16_t PA9throttle,uint16_t PA10throt
 
 void AssertThrottle(uint16_t* throttle)
 {
-#ifdef OptimizedThrottleSet
-	if(*throttle<ESC_PULSE_MIN||*throttle>ESC_PULSE_SAFE_MAX)
+	if(*throttle<ESC_PULSE_MIN)
 	{
 		*throttle=ESC_PULSE_MIN;
 	}
-	else if(*throttle>ESC_PULSE_MAX&&*throttle<=ESC_PULSE_SAFE_MAX)
+	else if(*throttle>ESC_PULSE_MAX)
 	{
 		*throttle=ESC_PULSE_MAX;
 	}
-#else
-	if(*throttle<ESC_PULSE_MIN||*throttle>ESC_PULSE_MAX)
-	{
-		*throttle=ESC_PULSE_MIN;
-	}
-#endif
 }
 
 void ErrorHandle(ErrorType errtype)
@@ -475,6 +587,9 @@ void ErrorHandle(ErrorType errtype)
 			break;
 		case ERR_IDENTIFICATION_REGISTERS_VALUE_NOT_EQUAL_H43_IN_HMC5883L:
 			ErrorLED(ERR_IDENTIFICATION_REGISTERS_VALUE_NOT_EQUAL_H43_IN_HMC5883L);
+			break;
+		case ERR_IIC_READ_REGISTERS_FAILED_IN_MPU_FRAME:
+			ErrorLED(ERR_IIC_READ_REGISTERS_FAILED_IN_MPU_FRAME);
 			break;
 		default:
 			ErrorLED(ERR_NOT_DEFINED);
@@ -831,6 +946,13 @@ float Clip(float a,float leftclip,float rightclip)
 	else return a;
 }
 
+uint32_t Clip_int(uint32_t a,uint32_t leftclip,uint32_t rightclip)
+{
+	if(a<leftclip) return leftclip;
+	else if(a>rightclip) return rightclip;
+	else return a;
+}
+
 #if UseTheHostComputerToVerifyAttitudeCalculation==1
 void HostComputerInit(void)
 {
@@ -897,3 +1019,143 @@ void HostComputerSendAttitude(EulerAngles attitude)
     }
 }
 #endif
+
+float NewYaw(float newyaw)
+{
+	if(newyaw>=PI)
+	{
+		return newyaw-PI*2.0f;
+	}
+	else if(newyaw<-PI)
+	{
+		return newyaw+PI*2.0f;
+	}
+	else
+	{
+		return newyaw;
+	}
+}
+
+void CalError(float cur[3],float target[3],float result[3])
+{
+	for(int i=0;i<3;i++)
+	{
+		result[i]=target[i]-cur[i];
+	}
+}
+
+void CalP(uint8_t type,float err[3],float result[3])
+{
+	ErrorType errtype;
+	switch(type)
+	{
+		case 0:
+			result[0]=PID_OUTER_K_P_R*err[0];
+			result[1]=PID_OUTER_K_P_P*err[1];
+			result[2]=PID_OUTER_K_P_Y*err[2];
+			break;
+		case 1:
+			result[0]=PID_INNER_K_P_X*err[0];
+			result[1]=PID_INNER_K_P_Y*err[1];
+			result[2]=PID_INNER_K_P_Z*err[2];
+			break;
+		default:
+			errtype=ERR_DEFAULT_WHEN_SWITCH;
+			ErrorHandle(errtype);
+			break;
+	}
+}
+
+void CalI(float err[3],float dt,float last_i[3],float throttle,float result_p[3],float result_d[3],float result[3])
+{
+	float tmp[3],tmp_inner_output[3],tmp_esc[4],delta[3];
+	int8_t arr[4][3]={{1,1,1},{-1,1,-1},{1,-1,-1},{-1,-1,1}};
+	uint8_t select[3]={1,1,1};
+	
+	tmp[0]=last_i[0]+err[0]*dt*PID_INNER_K_I_X;
+	tmp[1]=last_i[1]+err[1]*dt*PID_INNER_K_I_Y;
+	tmp[2]=last_i[2]+err[2]*dt*PID_INNER_K_I_Z;
+	
+	
+	//限制积分项大小
+	tmp[0]=Clip(tmp[0],-PID_INNER_INTEGRAL_LIMIT_X,PID_INNER_INTEGRAL_LIMIT_X);
+	tmp[1]=Clip(tmp[1],-PID_INNER_INTEGRAL_LIMIT_Y,PID_INNER_INTEGRAL_LIMIT_Y);
+	tmp[2]=Clip(tmp[2],-PID_INNER_INTEGRAL_LIMIT_Z,PID_INNER_INTEGRAL_LIMIT_Z);
+	
+	//条件积分
+	for(int i=0;i<3;i++)
+	{
+		delta[i]=tmp[i]-last_i[i];
+	}
+
+	for(int i=0;i<3;i++)
+	{
+		tmp_inner_output[i]=result_p[i]+tmp[i]+result_d[i];
+	}
+	CalESCValue(throttle,tmp_inner_output,tmp_esc);
+	for(int i=0;i<4;i++)
+	{
+		if(tmp_esc[i]<ESC_PULSE_MIN)
+		{
+			for(int j=0;j<3;j++)
+			{
+				if(delta[j]*arr[i][j]<0) select[j]=0;
+			}
+		}
+		else if(tmp_esc[i]>ESC_PULSE_MAX)
+		{
+			for(int j=0;j<3;j++)
+			{
+				if(delta[j]*arr[i][j]>0) select[j]=0;
+			}
+		}
+	}
+	for(int i=0;i<3;i++)
+	{
+		if(select[i]) result[i]=tmp[i];
+		else result[i]=last_i[i];
+	}
+}
+
+void CalD(float gyro[3],float dt,float last_gyro[3],float result[3])
+{
+	const float gain[3]={PID_INNER_K_D_X,PID_INNER_K_D_Y,PID_INNER_K_D_Z};
+	float filtered[3]={0.0f,0.0f,0.0f};
+
+	if(isfinite(dt) && dt>0.0f &&
+	   isfinite(PID_D_LPF_CUTOFF_HZ) && PID_D_LPF_CUTOFF_HZ>0.0f)
+	{
+		float tau=1.0f/(2.0f*PI*PID_D_LPF_CUTOFF_HZ);
+		float alpha=dt/(tau+dt);
+		for(int i=0;i<3;i++)
+		{
+			float raw_d=-gain[i]*(gyro[i]-last_gyro[i])/dt;
+			filtered[i]=result[i]+alpha*(raw_d-result[i]);
+			if(!isfinite(filtered[i]))
+			{
+				/* 任一轴无效时清零整组D，避免把非有限数带进混控。 */
+				for(int j=0;j<3;j++) filtered[j]=0.0f;
+				break;
+			}
+		}
+	}
+	for(int i=0;i<3;i++) result[i]=filtered[i];
+}
+
+//本CalESCValue()函数基于main.c中描述的电机位置图编写，若电机摆放位置不同，则本函数无效
+/***********************************************************************
+ *电机1：result[0]=base+inner_output[0]+inner_output[1]+inner_output[2]*
+ *电机2：result[1]=base-inner_output[0]+inner_output[1]-inner_output[2]*
+ *电机3：result[2]=base+inner_output[0]-inner_output[1]-inner_output[2]*
+ *电机4：result[3]=base-inner_output[0]-inner_output[1]+inner_output[2]*
+ ***********************************************************************
+ */
+void CalESCValue(float throttle,float inner_output[3],float result[4])
+{
+	float base;
+	base=ESC_PULSE_MIN+(ESC_PULSE_MAX-ESC_PULSE_MIN)*throttle;
+	result[0]=base+inner_output[0]+inner_output[1]+inner_output[2];
+	result[1]=base-inner_output[0]+inner_output[1]-inner_output[2];
+	result[2]=base+inner_output[0]-inner_output[1]-inner_output[2];
+	result[3]=base-inner_output[0]-inner_output[1]+inner_output[2];
+}
